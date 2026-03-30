@@ -1,0 +1,23 @@
+@startuml
+title S3 Commander - Системный контекст
+skinparam componentStyle rectangle
+
+actor "Пользователь" as user
+node "Терминал" as term
+rectangle "S3 Commander\n(s3-commander.py)" as app
+database "S3-совместимое хранилище\n(Ceph/MinIO/AWS S3)" as s3
+folder "Локальная файловая система" as fs
+database "HashiCorp Vault" as vault
+file "Зашифрованный конфиг\n(.enc)" as enc
+file "Обычный конфиг\n(s3_config.json)" as plain
+
+user --> term : Ввод с клавиатуры / навигация
+term --> app : Запуск и взаимодействие
+app --> fs : Просмотр / копирование / перемещение / удаление
+app --> s3 : Список / загрузка / скачивание / удаление / versioning
+app --> plain : Загрузка endpoint'ов
+app --> enc : Чтение зашифрованных данных
+app --> vault : Аутентификация и чтение секрета
+app --> term : Рендеринг TUI и статусы
+
+@enduml

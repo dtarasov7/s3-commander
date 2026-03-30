@@ -1,0 +1,27 @@
+@startuml
+title S3 Commander - Режимы загрузки конфигурации
+start
+
+if (Указан vault_url?) then (да)
+  :Аутентификация в Vault;
+  :Чтение секрета по vault_path;
+  :Извлечение endpoints;
+elseif (Указан encrypted_config?) then (да)
+  :Чтение .enc файла;
+  :Запрос пароля;
+  :Расшифровка (PBKDF2 + Fernet);
+  :Парсинг JSON endpoints;
+else (нет)
+  :Чтение обычного JSON файла;
+  :Парсинг списка endpoints;
+endif
+
+if (Endpoints загружены?) then (да)
+  :Инициализация TUI приложения;
+  stop
+else (нет)
+  :Вывод критической ошибки;
+  stop
+endif
+
+@enduml

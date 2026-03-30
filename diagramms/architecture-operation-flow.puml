@@ -1,0 +1,34 @@
+@startuml
+title S3 Commander - Copy/Move Operation Flow
+
+actor User
+participant "DualPaneApp" as App
+participant "PanelWidget\n(Source)" as Src
+participant "PanelWidget\n(Target)" as Dst
+participant "S3Manager" as S3
+participant "FileSystemBrowser" as FS
+participant "ProgressDialog" as Progress
+
+User -> App : Select items + press F5/F6
+App -> Src : Analyze selected items
+App -> Dst : Resolve target path/prefix
+App -> Progress : Open modal progress
+
+alt Source is FS and Target is S3
+  App -> FS : Read local files
+  App -> S3 : Upload objects
+else Source is S3 and Target is FS
+  App -> S3 : Download objects
+  App -> FS : Write local files
+else Source is S3 and Target is S3
+  App -> S3 : Server-side copy
+else Source is FS and Target is FS
+  App -> FS : Copy or move files
+end
+
+App -> Progress : Update counters and speed
+App -> Src : Refresh source panel
+App -> Dst : Refresh target panel
+App --> User : Show completion result
+
+@enduml

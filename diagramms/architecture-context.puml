@@ -1,0 +1,23 @@
+@startuml
+title S3 Commander - System Context
+skinparam componentStyle rectangle
+
+actor "User" as user
+node "Terminal" as term
+rectangle "S3 Commander\n(s3-commander.py)" as app
+database "S3-compatible Storage\n(Ceph/MinIO/AWS S3)" as s3
+folder "Local Filesystem" as fs
+database "HashiCorp Vault" as vault
+file "Encrypted Config\n(.enc)" as enc
+file "Plain Config\n(s3_config.json)" as plain
+
+user --> term : Keyboard input / navigation
+term --> app : Run and interact
+app --> fs : Browse / copy / move / delete
+app --> s3 : List / upload / download / delete / versioning
+app --> plain : Load endpoints
+app --> enc : Read encrypted bytes
+app --> vault : Auth + read secret
+app --> term : TUI rendering and status
+
+@enduml

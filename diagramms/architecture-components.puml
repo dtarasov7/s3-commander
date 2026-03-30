@@ -1,0 +1,47 @@
+@startuml
+title S3 Commander - Component View
+skinparam componentStyle rectangle
+
+package "Application Core" {
+  [DualPaneApp]
+  [PanelWidget]
+}
+
+package "Configuration Layer" {
+  [S3Config]
+  [config_encryptor.py]
+}
+
+package "Storage Access Layer" {
+  [S3Manager]
+  [FileSystemBrowser]
+  [LRUCache]
+}
+
+package "UI Layer (urwid)" {
+  [Dialogs]
+  [SelectableText]
+  [ScrollBar]
+}
+
+database "S3 API" as s3api
+folder "Local FS API" as fsapi
+database "Vault API" as vaultapi
+file "Config Files" as cfgfiles
+
+[DualPaneApp] --> [PanelWidget]
+[PanelWidget] --> [S3Manager]
+[PanelWidget] --> [FileSystemBrowser]
+[PanelWidget] --> [Dialogs]
+[PanelWidget] --> [SelectableText]
+[PanelWidget] --> [ScrollBar]
+
+[S3Config] --> [DualPaneApp] : provides endpoints
+[config_encryptor.py] --> [S3Config] : encrypted input format
+[S3Manager] --> [LRUCache]
+[S3Manager] --> s3api
+[FileSystemBrowser] --> fsapi
+[S3Config] --> vaultapi
+[S3Config] --> cfgfiles
+
+@enduml

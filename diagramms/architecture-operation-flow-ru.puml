@@ -1,0 +1,34 @@
+@startuml
+title S3 Commander - Поток операций копирования/перемещения
+
+actor User as Пользователь
+participant "DualPaneApp" as App
+participant "PanelWidget\n(Source)" as Src
+participant "PanelWidget\n(Target)" as Dst
+participant "S3Manager" as S3
+participant "FileSystemBrowser" as FS
+participant "ProgressDialog" as Progress
+
+Пользователь -> App : Выбор элементов + F5/F6
+App -> Src : Анализ выбранных элементов
+App -> Dst : Определение целевого пути/префикса
+App -> Progress : Открыть модальное окно прогресса
+
+alt Источник FS и назначение S3
+  App -> FS : Чтение локальных файлов
+  App -> S3 : Загрузка объектов
+else Источник S3 и назначение FS
+  App -> S3 : Скачивание объектов
+  App -> FS : Запись локальных файлов
+else Источник S3 и назначение S3
+  App -> S3 : Server-side copy
+else Источник FS и назначение FS
+  App -> FS : Копирование или перемещение файлов
+end
+
+App -> Progress : Обновление счетчиков и скорости
+App -> Src : Обновление исходной панели
+App -> Dst : Обновление целевой панели
+App --> Пользователь : Показ результата операции
+
+@enduml

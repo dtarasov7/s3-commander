@@ -1,0 +1,47 @@
+@startuml
+title S3 Commander - Компонентная схема
+skinparam componentStyle rectangle
+
+package "Ядро приложения" {
+  [DualPaneApp]
+  [PanelWidget]
+}
+
+package "Слой конфигурации" {
+  [S3Config]
+  [config_encryptor.py]
+}
+
+package "Слой доступа к хранилищам" {
+  [S3Manager]
+  [FileSystemBrowser]
+  [LRUCache]
+}
+
+package "UI слой (urwid)" {
+  [Dialogs]
+  [SelectableText]
+  [ScrollBar]
+}
+
+database "S3 API" as s3api
+folder "API локальной ФС" as fsapi
+database "Vault API" as vaultapi
+file "Файлы конфигурации" as cfgfiles
+
+[DualPaneApp] --> [PanelWidget]
+[PanelWidget] --> [S3Manager]
+[PanelWidget] --> [FileSystemBrowser]
+[PanelWidget] --> [Dialogs]
+[PanelWidget] --> [SelectableText]
+[PanelWidget] --> [ScrollBar]
+
+[S3Config] --> [DualPaneApp] : передает endpoints
+[config_encryptor.py] --> [S3Config] : формат зашифрованного ввода
+[S3Manager] --> [LRUCache]
+[S3Manager] --> s3api
+[FileSystemBrowser] --> fsapi
+[S3Config] --> vaultapi
+[S3Config] --> cfgfiles
+
+@enduml

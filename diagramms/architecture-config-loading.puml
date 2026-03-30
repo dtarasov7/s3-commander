@@ -1,0 +1,27 @@
+@startuml
+title S3 Commander - Configuration Loading Modes
+start
+
+if (vault_url is set?) then (yes)
+  :Authenticate to Vault;
+  :Read secret by vault_path;
+  :Extract endpoints;
+elseif (encrypted_config is set?) then (yes)
+  :Read .enc file;
+  :Prompt for password;
+  :Decrypt content (PBKDF2 + Fernet);
+  :Parse JSON endpoints;
+else (no)
+  :Read plaintext JSON file;
+  :Parse endpoints list;
+endif
+
+if (endpoints loaded?) then (yes)
+  :Initialize TUI application;
+  stop
+else (no)
+  :Print critical error;
+  stop
+endif
+
+@enduml
