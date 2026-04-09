@@ -44,7 +44,12 @@ Optional endpoint fields:
 
 - `buckets`: strict static bucket list (skip list-buckets API)
 - `extra_buckets`: additional buckets merged with API-discovered buckets
+- `verify_ssl`: enable/disable TLS certificate verification (`true` by default)
 - `ca_bundle`: path to CA bundle for TLS verification
+
+TLS notes:
+- set `verify_ssl` to `false` only in non-production/test environments.
+- use `ca_bundle` when endpoint certificate chain is signed by a private/custom CA.
 
 ## 4. Running the Application
 
@@ -74,6 +79,12 @@ Notes:
 
 - If `--vault-pass` is not provided, Vault password is requested interactively.
 - Passwords passed via CLI are less secure (shell history/process list).
+- Runtime errors are logged to `s3-commander.log` by default.
+
+Logging options:
+
+- `--debug`: enable extended debug logging.
+- `--log-file <path>`: write logs to a custom file path.
 
 ## 5. Interface and Panel Modes
 
@@ -118,6 +129,7 @@ Additional:
 - `Ctrl+V`: Quick View
 - `Ctrl+B`: save current location as bookmark
 - `Alt+B`: open bookmarks
+- In S3 connection error dialog: `S` (or `Ы` in Russian layout) saves diagnostics report to file
 
 ## 7. Common Workflows
 
@@ -188,7 +200,8 @@ Viewing:
 
 - `F3` opens file viewer.
 - `Ctrl+V` enables quick preview.
-- `F4` shows detailed info (metadata, ACL/owner, URI, etc. for S3).
+- `F4` shows detailed info (metadata, ACL/owner, URI, response headers/IDs, backend hints for S3).
+- For optional S3 APIs, `F4` now shows explicit status (`None`, `Unavailable (...)`, `Unsupported (...)`) instead of hiding fields.
 
 ## 10. Bookmarks
 
@@ -215,7 +228,11 @@ Delete bookmark:
 ## 12. Troubleshooting
 
 - `ModuleNotFoundError` on startup: install dependencies with `pip`.
-- Endpoint is unreachable: verify URL, DNS/network, port, and TLS settings (`ca_bundle`).
+- Endpoint is unreachable: verify URL, DNS/network, port, and TLS settings (`verify_ssl`, `ca_bundle`).
+- S3 connection diagnostic dialog now includes endpoint stage, API metadata, DNS/TCP/TLS probes, and certificate details.
+- In the connection error dialog, use `Save to file (S/Ы)` to persist the full report to a text file.
+- In `F4` info, `Unavailable (...)` usually means permission issue; `Unsupported (...)` usually means backend/API limitation.
+- Check runtime log (`s3-commander.log` by default) for stack traces and operation-level errors.
 - Vault error: check `--vault-url`, `--vault-path`, permissions, and auth method.
 - Encrypted config decryption error: verify password and `.enc` file integrity.
 

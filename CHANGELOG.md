@@ -4,6 +4,17 @@ All notable changes to this project are documented in this file.
 
 This is the first public changelog entry for the repository, so there are no earlier version records.
 
+## [1.12.0] - 2026-04-08
+
+### Added
+
+- Endpoint-level TLS toggle in config: `verify_ssl` (`true` by default).
+- Explicit support and validation for endpoint `ca_bundle` path.
+- Detailed S3 connection error diagnostics dialog (stage, API metadata, DNS/TCP/TLS probes, certificate info).
+- Save diagnostics report to `.txt` file directly from the connection error dialog (`S` / `Ы` hotkey).
+- `F4:Info` updated for better MinIO/Ceph compatibility: backend hints, response metadata, and explicit optional-feature statuses (`None` / `Unavailable` / `Unsupported`).
+- Added runtime logging to file: errors are always persisted; `--debug` enables extended operation traces.
+
 ## [1.11.0] - 2026-03-29
 
 ### Added

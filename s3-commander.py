@@ -11,7 +11,13 @@ import fnmatch
 import urwid
 import boto3
 import base64
-from botocore.exceptions import ClientError
+from botocore.exceptions import (
+    ClientError,
+    EndpointConnectionError,
+    ConnectTimeoutError,
+    ReadTimeoutError,
+    SSLError,
+)
 from botocore.config import Config
 from datetime import datetime, timezone
 import tempfile
@@ -20,10 +26,14 @@ import json
 import threading
 import time
 import platform
+import ssl
+import traceback
 
 import argparse
 import getpass
 import requests  # Для Vault (нужен pip install requests, обычно есть везде)
+import logging
+from logging.handlers import RotatingFileHandler
 # Для шифрования (нужен pip install cryptography)
 try:
     from cryptography.fernet import Fernet
@@ -37,8 +47,115 @@ import socket
 from urllib.parse import urlparse
 from collections import OrderedDict
 
-__VERSION__ = "1.11.0"
+__VERSION__ = "1.12.0"
 __AUTHOR__ = "Tarasov Dmitry"
+
+APP_LOGGER = logging.getLogger("s3_commander")
+APP_LOG_PATH = None
+
+
+def _sanitize_for_log(message):
+    text = str(message) if message is not None else ""
+    substitutions = [
+        (r'(?i)(X-Amz-Signature=)[^&\s]+', r'\1***'),
+        (r'(?i)(X-Amz-Credential=)[^&\s]+', r'\1***'),
+        (r'(?i)(X-Amz-Security-Token=)[^&\s]+', r'\1***'),
+        (r'(?i)("?(?:secret_key|password|token|vault_pass|vault-pass|authorization)"?\s*:\s*)"(.*?)"', r'\1"***"'),
+        (r'(?i)((?:secret_key|password|token|vault_pass|vault-pass|authorization)\s*=\s*)([^\s,]+)', r'\1***'),
+        (r'(?i)(X-Vault-Token:\s*)(.+)', r'\1***'),
+    ]
+    for pattern, replacement in substitutions:
+        text = re.sub(pattern, replacement, text)
+    return text
+
+
+def log_debug(message):
+    APP_LOGGER.debug(_sanitize_for_log(message))
+
+
+def log_info(message):
+    APP_LOGGER.info(_sanitize_for_log(message))
+
+
+def log_warning(message):
+    APP_LOGGER.warning(_sanitize_for_log(message))
+
+
+def log_error(message):
+    APP_LOGGER.error(_sanitize_for_log(message))
+
+
+def log_exception(context, error=None):
+    if error is None:
+        APP_LOGGER.exception(_sanitize_for_log(context))
+    else:
+        APP_LOGGER.exception(_sanitize_for_log(f"{context}: {error}"))
+
+
+def setup_logging(log_file, debug=False):
+    global APP_LOG_PATH
+
+    level_name = "DEBUG" if debug else "ERROR"
+    log_level = logging.DEBUG if debug else logging.ERROR
+
+    APP_LOGGER.handlers.clear()
+    APP_LOGGER.propagate = False
+    APP_LOGGER.setLevel(logging.DEBUG)
+
+    log_path = os.path.abspath(os.path.expanduser(log_file))
+    APP_LOG_PATH = log_path
+
+    try:
+        log_dir = os.path.dirname(log_path)
+        if log_dir and not os.path.exists(log_dir):
+            os.makedirs(log_dir, exist_ok=True)
+
+        file_handler = RotatingFileHandler(
+            log_path,
+            maxBytes=5 * 1024 * 1024,
+            backupCount=5,
+            encoding='utf-8'
+        )
+        file_handler.setLevel(log_level)
+        file_handler.setFormatter(logging.Formatter(
+            '%(asctime)s | %(levelname)s | %(threadName)s | %(message)s',
+            '%Y-%m-%d %H:%M:%S'
+        ))
+        APP_LOGGER.addHandler(file_handler)
+    except Exception as e:
+        fallback_handler = logging.StreamHandler(sys.stderr)
+        fallback_handler.setLevel(logging.ERROR)
+        fallback_handler.setFormatter(logging.Formatter(
+            '%(asctime)s | %(levelname)s | %(message)s',
+            '%Y-%m-%d %H:%M:%S'
+        ))
+        APP_LOGGER.addHandler(fallback_handler)
+        APP_LOGGER.error(_sanitize_for_log(f"Failed to initialize log file '{log_path}': {e}"))
+        return None
+
+    logging.getLogger('botocore').setLevel(logging.WARNING)
+    logging.getLogger('boto3').setLevel(logging.WARNING)
+    log_info(f"Logging initialized: level={level_name}, file={log_path}")
+    return log_path
+
+
+def install_exception_logging():
+    def _handle_exception(exc_type, exc_value, exc_traceback):
+        if issubclass(exc_type, KeyboardInterrupt):
+            return sys.__excepthook__(exc_type, exc_value, exc_traceback)
+
+        APP_LOGGER.critical(
+            _sanitize_for_log(f"Unhandled exception: {exc_value}"),
+            exc_info=(exc_type, exc_value, exc_traceback)
+        )
+        try:
+            sys.__stderr__.write(
+                f"\nCRITICAL ERROR: {exc_value}\nSee log file for details: {APP_LOG_PATH or 'stderr'}\n"
+            )
+        except Exception:
+            pass
+
+    sys.excepthook = _handle_exception
 
 
 class BookmarksDialog(urwid.WidgetWrap):
@@ -232,16 +349,20 @@ class S3Config:
 
     def _exit_error(self, message):
         """Вывод ошибки и завершение программы"""
+        log_error(f"CRITICAL CONFIG ERROR: {message}")
         print(f"\nCRITICAL ERROR: {message}")
         sys.exit(1)
 
     def load_config(self):
         """Маршрутизация загрузки в зависимости от аргументов"""
         if self.args.vault_url:
+            log_info("Loading configuration mode: vault")
             self._load_from_vault()
         elif self.args.encrypted_config:
+            log_info("Loading configuration mode: encrypted")
             self._load_from_encrypted_file()
         else:
+            log_info("Loading configuration mode: plaintext")
             self._load_from_plain_file()
 
     # --- РЕЖИМ 1: Обычный файл ---
@@ -252,12 +373,15 @@ class S3Config:
                              "Run with default settings or create config file manually.")
         
         try:
+            log_debug(f"Reading plaintext config file: {config_file}")
             with open(config_file, 'r') as f:
                 data = json.load(f)
                 self.endpoints = data.get('endpoints', [])
+            log_info(f"Loaded endpoints from plaintext config: {len(self.endpoints)}")
         except json.JSONDecodeError as e:
             self._exit_error(f"Syntax error in '{config_file}': {e}")
         except Exception as e:
+            log_exception(f"Failed to read plaintext config '{config_file}'", e)
             self._exit_error(f"Cannot read config '{config_file}': {e}")
 
         if not self.endpoints:
@@ -274,6 +398,7 @@ class S3Config:
 
         try:
             # Читаем ВСЕ байты
+            log_debug(f"Reading encrypted config file: {enc_file}")
             with open(enc_file, 'rb') as f:
                 file_content = f.read()
             
@@ -316,11 +441,13 @@ class S3Config:
                 json_str = decrypted_data.decode('utf-8')
                 data = json.loads(json_str)
                 self.endpoints = data.get('endpoints', [])
+                log_info(f"Loaded endpoints from encrypted config: {len(self.endpoints)}")
             except json.JSONDecodeError:
                 self._exit_error("Decrypted data is not valid JSON. Check source file integrity.")
                 
         except Exception as e:
             # Ловим любые другие неожиданные ошибки
+            log_exception(f"Unexpected decryption error for '{enc_file}'", e)
             self._exit_error(f"Unexpected error during decryption: {str(e)}")
 
     # --- РЕЖИМ 3: HashiCorp Vault ---
@@ -338,6 +465,7 @@ class S3Config:
             vault_pass = getpass.getpass("Vault Password: ")
 
         try:
+            log_info(f"Connecting to Vault: {vault_url}")
             # 1. Авторизация (Userpass auth method)
             login_url = f"{vault_url}/v1/auth/userpass/login/{vault_user}"
             resp = requests.post(login_url, json={"password": vault_pass}, timeout=5)
@@ -393,10 +521,13 @@ class S3Config:
                 
             if not self.endpoints:
                 self._exit_error(f"Secret '{vault_path}' read, but no 'endpoints' found inside.")
+            log_info(f"Loaded endpoints from Vault secret '{vault_path}': {len(self.endpoints)}")
 
         except requests.exceptions.RequestException as e:
+            log_exception("Vault network error", e)
             self._exit_error(f"Network error connecting to Vault: {e}")
         except Exception as e:
+            log_exception("Vault processing error", e)
             self._exit_error(f"Vault error: {e}")
 
     def save_config(self):
@@ -465,6 +596,7 @@ class S3Manager:
 
         self.is_connected = False
         self.connection_error = None
+        self.connection_error_details = None
         self.versioning_status_cache = {}
         self.s3_needs_refresh = True
 
@@ -475,17 +607,34 @@ class S3Manager:
         self.object_cache = LRUCache(maxsize=1000)
         self.bucket_cache = LRUCache(maxsize=10)
 
+        self.verify_ssl = self._parse_verify_ssl(endpoint_config.get("verify_ssl", True))
+        log_debug(
+            f"[{self.endpoint_name}] Init S3 manager: url={self.endpoint_url}, "
+            f"verify_ssl={self.verify_ssl}, static_buckets={len(self.static_buckets)}, "
+            f"extra_buckets={len(self.extra_buckets)}"
+        )
         # БЫСТРАЯ ПРОВЕРКА: доступен ли endpoint перед созданием клиента
         can_connect, error_msg = check_s3_endpoint_connectivity(self.endpoint_url, timeout=2)
 
-        ca_bundle = endpoint_config.get("ca_bundle")
+        self.ca_bundle = endpoint_config.get("ca_bundle")
 
         if not can_connect:
             self.s3_client = None
             self.connection_error = error_msg
+            self.connection_error_details = self._build_connection_error_details("TCP pre-check", error_msg)
+            log_error(f"[{self.endpoint_name}] Endpoint pre-check failed: {error_msg}")
             return
 
         try:
+            if self.verify_ssl and self.ca_bundle and not os.path.exists(self.ca_bundle):
+                self.s3_client = None
+                self.connection_error = f"CA bundle file not found: {self.ca_bundle}"
+                self.connection_error_details = self._build_connection_error_details(
+                    "TLS config validation", self.connection_error
+                )
+                log_error(f"[{self.endpoint_name}] {self.connection_error}")
+                return
+
             # Настройка коротких таймаутов для boto3
             config = Config(
                 connect_timeout=3,
@@ -493,17 +642,264 @@ class S3Manager:
                 retries={'max_attempts': 1}  # Только 1 попытка
             )
 
+            verify_param = False if not self.verify_ssl else (self.ca_bundle if self.ca_bundle else True)
+
             self.s3_client = boto3.client(
                 's3',
                 endpoint_url=self.endpoint_url,
                 aws_access_key_id=self.access_key,
                 aws_secret_access_key=self.secret_key,
                 config=config,
-                verify=ca_bundle if ca_bundle else True,
+                verify=verify_param,
             )
+            log_info(f"[{self.endpoint_name}] S3 client initialized successfully")
         except Exception as e:
             self.s3_client = None
             self.connection_error = str(e)
+            self.connection_error_details = self._build_connection_error_details(
+                "boto3 client initialization", e
+            )
+            log_exception(f"[{self.endpoint_name}] Failed to initialize boto3 S3 client", e)
+
+    def _set_connection_error(self, message, error=None, stage=None, with_details=False):
+        self.connection_error = message
+        if with_details:
+            details_source = error if error is not None else message
+            self.connection_error_details = self._build_connection_error_details(stage or "operation", details_source)
+        else:
+            self.connection_error_details = None
+
+        stage_text = stage or "operation"
+        log_error(f"[{self.endpoint_name}] {stage_text}: {message}")
+        if error is not None:
+            log_exception(f"[{self.endpoint_name}] {stage_text}", error)
+
+    @staticmethod
+    def _parse_verify_ssl(value):
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, (int, float)):
+            return bool(value)
+        if isinstance(value, str):
+            normalized = value.strip().lower()
+            if normalized in ("1", "true", "yes", "y", "on"):
+                return True
+            if normalized in ("0", "false", "no", "n", "off"):
+                return False
+        return True
+
+    @staticmethod
+    def _format_cert_name(name_parts):
+        try:
+            chunks = []
+            for rdn in name_parts or []:
+                for key, value in rdn:
+                    chunks.append(f"{key}={value}")
+            return ", ".join(chunks) if chunks else None
+        except Exception:
+            return None
+
+    def _collect_endpoint_probe_details(self):
+        parsed = urlparse(self.endpoint_url)
+        scheme = (parsed.scheme or "").lower()
+        host = parsed.hostname
+        port = parsed.port
+
+        if port is None:
+            port = 443 if scheme == "https" else 80
+
+        probe_lines = [
+            f"Endpoint parse: scheme={scheme or 'n/a'}, host={host or 'n/a'}, port={port}",
+        ]
+
+        if not host:
+            probe_lines.append("DNS lookup: skipped (host is empty)")
+            return probe_lines
+
+        try:
+            dns_addrs = sorted({
+                item[4][0] for item in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+            })
+            if dns_addrs:
+                if len(dns_addrs) > 10:
+                    probe_lines.append(
+                        f"DNS addresses: {', '.join(dns_addrs[:10])} (+{len(dns_addrs) - 10} more)"
+                    )
+                else:
+                    probe_lines.append(f"DNS addresses: {', '.join(dns_addrs)}")
+            else:
+                probe_lines.append("DNS addresses: no records")
+        except Exception as e:
+            probe_lines.append(f"DNS lookup error: {e}")
+
+        try:
+            started = time.time()
+            with socket.create_connection((host, port), timeout=2.5):
+                elapsed_ms = int((time.time() - started) * 1000)
+            probe_lines.append(f"TCP probe: success ({elapsed_ms} ms)")
+        except Exception as e:
+            probe_lines.append(f"TCP probe: failed ({e})")
+
+        if scheme == "https":
+            try:
+                if self.verify_ssl:
+                    context = ssl.create_default_context(cafile=self.ca_bundle) if self.ca_bundle else ssl.create_default_context()
+                else:
+                    context = ssl._create_unverified_context()
+
+                with socket.create_connection((host, port), timeout=3.0) as raw_sock:
+                    with context.wrap_socket(raw_sock, server_hostname=host) as tls_sock:
+                        cert = tls_sock.getpeercert()
+                        cipher_info = tls_sock.cipher()
+                        cipher = cipher_info[0] if cipher_info else "n/a"
+                        probe_lines.append(f"TLS probe: success (protocol={tls_sock.version()}, cipher={cipher})")
+
+                        if cert:
+                            subject = self._format_cert_name(cert.get("subject"))
+                            issuer = self._format_cert_name(cert.get("issuer"))
+                            valid_from = cert.get("notBefore")
+                            valid_until = cert.get("notAfter")
+
+                            if subject:
+                                probe_lines.append(f"Cert subject: {subject}")
+                            if issuer:
+                                probe_lines.append(f"Cert issuer: {issuer}")
+                            if valid_from:
+                                probe_lines.append(f"Cert valid from: {valid_from}")
+                            if valid_until:
+                                probe_lines.append(f"Cert valid until: {valid_until}")
+            except Exception as e:
+                probe_lines.append(f"TLS probe: failed ({e})")
+
+        return probe_lines
+
+    def _build_connection_error_details(self, stage, error):
+        raw_error = str(error) if error is not None else "Unknown error"
+        raw_error_lower = raw_error.lower()
+        reason = "Unknown connection error"
+        hint = "Check endpoint URL, credentials, and network route."
+        extra_details = []
+
+        if isinstance(error, ClientError):
+            err = error.response.get("Error", {}) if isinstance(error.response, dict) else {}
+            code = err.get("Code", "Unknown")
+            message = err.get("Message", raw_error)
+            meta = error.response.get("ResponseMetadata", {}) if isinstance(error.response, dict) else {}
+            http_status = meta.get("HTTPStatusCode")
+            request_id = meta.get("RequestId")
+            host_id = meta.get("HostId")
+            retry_attempts = meta.get("RetryAttempts")
+            headers = meta.get("HTTPHeaders", {}) if isinstance(meta.get("HTTPHeaders"), dict) else {}
+            operation_name = getattr(error, "operation_name", None)
+
+            reason = f"S3 API error ({code})"
+            extra_details.append(f"S3 message: {message}")
+            if http_status is not None:
+                extra_details.append(f"HTTP status: {http_status}")
+            if operation_name:
+                extra_details.append(f"S3 operation: {operation_name}")
+            if request_id:
+                extra_details.append(f"RequestId: {request_id}")
+            if host_id:
+                extra_details.append(f"HostId: {host_id}")
+            if retry_attempts is not None:
+                extra_details.append(f"Retry attempts: {retry_attempts}")
+            if headers:
+                interesting_header_keys = [
+                    "x-amz-request-id",
+                    "x-amz-id-2",
+                    "date",
+                    "server",
+                    "content-type",
+                    "content-length",
+                    "via",
+                    "x-cache",
+                    "x-envoy-upstream-service-time",
+                ]
+                for hdr_key in interesting_header_keys:
+                    hdr_val = headers.get(hdr_key)
+                    if hdr_val:
+                        extra_details.append(f"Header {hdr_key}: {hdr_val}")
+
+            if code in ("InvalidAccessKeyId", "SignatureDoesNotMatch", "AccessDenied"):
+                hint = "Verify access_key/secret_key and permissions for this endpoint."
+            elif code in ("RequestTimeTooSkewed",):
+                hint = "Check local system time and NTP sync."
+            else:
+                hint = "Server responded with S3 API error. Check endpoint-side logs and IAM policy."
+        elif isinstance(error, EndpointConnectionError):
+            reason = "Cannot reach endpoint (connection refused/unreachable)"
+            hint = "Verify host, port, firewall rules, and that S3 service is up."
+        elif isinstance(error, ConnectTimeoutError):
+            reason = "Connect timeout"
+            hint = "Network path is slow or blocked. Check route/firewall and endpoint availability."
+        elif isinstance(error, ReadTimeoutError):
+            reason = "Read timeout"
+            hint = "Server accepted connection but did not answer in time."
+        elif isinstance(error, SSLError):
+            reason = "TLS certificate/handshake error"
+            hint = "Provide valid ca_bundle or set verify_ssl=false for non-production environments."
+        elif "cannot resolve hostname" in raw_error_lower or "name or service not known" in raw_error_lower:
+            reason = "DNS resolution error"
+            hint = "Check endpoint hostname and DNS settings."
+        elif "timeout" in raw_error_lower:
+            reason = "Timeout while connecting to endpoint"
+            hint = "Check network latency, firewall, and endpoint status."
+        elif "certificate" in raw_error_lower or "ssl" in raw_error_lower:
+            reason = "TLS certificate validation error"
+            hint = "Use ca_bundle for custom CA or disable verification with verify_ssl=false."
+        elif "cannot connect to" in raw_error_lower:
+            reason = "TCP connection failed"
+            hint = "Check host/port, service state, and firewall rules."
+
+        tls_verify_state = "enabled" if self.verify_ssl else "disabled"
+        ca_bundle_state = self.ca_bundle if self.ca_bundle else "<system trust store>"
+
+        if (not self.verify_ssl) and self.ca_bundle:
+            extra_details.append("CA bundle is configured but ignored because verify_ssl=false")
+
+        exception_only = ""
+        if error is not None:
+            try:
+                exception_only = "".join(traceback.format_exception_only(type(error), error)).strip()
+            except Exception:
+                exception_only = ""
+            if exception_only and exception_only != raw_error:
+                extra_details.append(f"Exception: {exception_only}")
+
+            cause = getattr(error, "__cause__", None)
+            if cause is not None:
+                extra_details.append(f"Root cause: {repr(cause)}")
+
+        probe_lines = self._collect_endpoint_probe_details()
+        timestamp_utc = datetime.now(timezone.utc).isoformat()
+
+        lines = [
+            f"Endpoint: {self.endpoint_name}",
+            f"URL: {self.endpoint_url}",
+            f"Stage: {stage}",
+            f"Timestamp (UTC): {timestamp_utc}",
+            f"TLS verification: {tls_verify_state}",
+            f"CA bundle: {ca_bundle_state}",
+            "",
+            f"Reason: {reason}",
+            f"Details: {raw_error}",
+        ]
+
+        if extra_details:
+            lines.append("")
+            lines.append("Additional details:")
+            lines.extend([f"- {line}" for line in extra_details])
+
+        if probe_lines:
+            lines.append("")
+            lines.append("Endpoint diagnostics:")
+            lines.extend([f"- {line}" for line in probe_lines])
+
+        lines.append("")
+        lines.append(f"What to check: {hint}")
+
+        return "\n".join(lines)
 
     def _read_bucket_seeds_file(self, filepath="s3_buckets.txt"):
         # Формат: "<bucket> <epoch>" или просто "<bucket>"
@@ -554,8 +950,11 @@ class S3Manager:
         if self.s3_client is None:
             return []
 
+        log_debug(f"[{self.endpoint_name}] List buckets requested (force={force})")
+
         # Если не force и есть кеш и не нужен рефреш - отдаем кеш
         if not force and self.bucket_list_cache is not None and not self.s3_needs_refresh:
+            log_debug(f"[{self.endpoint_name}] Returning cached bucket list: {len(self.bucket_list_cache)}")
             return self.bucket_list_cache
 
         buckets = []
@@ -571,10 +970,12 @@ class S3Manager:
             try:
                 resp = self.s3_client.list_buckets()
                 self.is_connected = True
+                self.connection_error = None
+                self.connection_error_details = None
                 buckets = resp.get("Buckets", []) if isinstance(resp, dict) else []
             except (ClientError, Exception) as e:
                 self.is_connected = False
-                self.connection_error = str(e)
+                self._set_connection_error(str(e), error=e, stage="ListBuckets", with_details=True)
                 buckets = []
 
         if self.extra_buckets:
@@ -623,30 +1024,38 @@ class S3Manager:
         self.bucket_list_cache = buckets
         self.bucket_list_cache_ts = datetime.now()
         self.s3_needs_refresh = False
+        log_info(f"[{self.endpoint_name}] Buckets loaded: {len(buckets)}")
 
         return buckets
 
     def create_bucket(self, bucket_name):
         if self.s3_client is None:
             return False
+        log_debug(f"[{self.endpoint_name}] Create bucket: {bucket_name}")
         try:
             self.s3_client.create_bucket(Bucket=bucket_name)
+            log_info(f"[{self.endpoint_name}] Bucket created: {bucket_name}")
             return True
-        except (ClientError, Exception):
+        except (ClientError, Exception) as e:
+            self._set_connection_error(f"Create bucket error: {e}", error=e, stage="CreateBucket")
             return False
 
     def delete_bucket(self, bucket_name):
         if self.s3_client is None:
             return False
+        log_debug(f"[{self.endpoint_name}] Delete bucket: {bucket_name}")
         try:
             self.s3_client.delete_bucket(Bucket=bucket_name)
+            log_info(f"[{self.endpoint_name}] Bucket deleted: {bucket_name}")
             return True
-        except (ClientError, Exception):
+        except (ClientError, Exception) as e:
+            self._set_connection_error(f"Delete bucket error: {e}", error=e, stage="DeleteBucket")
             return False
 
     def list_objects(self, bucket_name, prefix=''):
         if self.s3_client is None:
             return [], []
+        log_debug(f"[{self.endpoint_name}] List objects: bucket={bucket_name}, prefix={prefix}")
         try:
             paginator = self.s3_client.get_paginator('list_objects_v2')
             pages = paginator.paginate(Bucket=bucket_name, Prefix=prefix, Delimiter='/')
@@ -665,12 +1074,14 @@ class S3Manager:
                             files.append(obj)
 
             return folders, files
-        except (ClientError, Exception):
+        except (ClientError, Exception) as e:
+            self._set_connection_error(f"List objects error: {e}", error=e, stage="ListObjects")
             return [], []
 
     def list_all_objects(self, bucket_name, prefix=''):
         if self.s3_client is None:
             return []
+        log_debug(f"[{self.endpoint_name}] List all objects: bucket={bucket_name}, prefix={prefix}")
         try:
             paginator = self.s3_client.get_paginator('list_objects_v2')
             pages = paginator.paginate(Bucket=bucket_name, Prefix=prefix)
@@ -683,7 +1094,8 @@ class S3Manager:
                             objects.append(obj)
 
             return objects
-        except (ClientError, Exception):
+        except (ClientError, Exception) as e:
+            self._set_connection_error(f"List all objects error: {e}", error=e, stage="ListAllObjects")
             return []
 
     def count_objects(self, bucket_name, prefix='', progress_cb=None, loop=None):
@@ -728,7 +1140,8 @@ class S3Manager:
             self.object_cache.put(cache_key, result)
             return result
 
-        except (ClientError, Exception):
+        except (ClientError, Exception) as e:
+            self._set_connection_error(f"Count objects error: {e}", error=e, stage="CountObjects")
             return None, None
 
     def list_objects_lazy(self, bucket_name, prefix='', page_size=1000, use_versioning=False):
@@ -819,7 +1232,8 @@ class S3Manager:
                     files = list(files_map.values())
                     yield folders, files
 
-        except (ClientError, Exception):
+        except (ClientError, Exception) as e:
+            self._set_connection_error(f"List objects lazy error: {e}", error=e, stage="ListObjectsLazy")
             yield [], []
 
     def invalidate_cache(self, bucket_name=None, prefix=None):
@@ -870,7 +1284,7 @@ class S3Manager:
                         versions.append(v)
             return versions
         except (ClientError, Exception) as e:
-            self.connection_error = f"list version error: {str(e)}"
+            self._set_connection_error(f"List version error: {e}", error=e, stage="ListObjectVersions")
             return []
 
     def download_object(self, bucket_name, key, local_path, version_id=None, callback=None):
@@ -889,14 +1303,16 @@ class S3Manager:
         """
         if self.s3_client is None:
             return False
+        log_debug(f"[{self.endpoint_name}] Download object: bucket={bucket_name}, key={key}, version_id={version_id}")
         try:
             extra_args = {}
             if version_id:
                 extra_args['VersionId'] = version_id
             self.s3_client.download_file(bucket_name, key, local_path, ExtraArgs=extra_args, Callback=callback)
+            log_info(f"[{self.endpoint_name}] Download completed: s3://{bucket_name}/{key} -> {local_path}")
             return True
         except (ClientError, Exception) as e:
-            self.connection_error = f"Download error: {str(e)}"
+            self._set_connection_error(f"Download error: {e}", error=e, stage="DownloadObject")
             return False
 
     # ОБНОВЛЕНИЕ S3 только при изменениях
@@ -907,13 +1323,15 @@ class S3Manager:
     def upload_file(self, local_path, bucket_name, key):
         if self.s3_client is None:
             return False
+        log_debug(f"[{self.endpoint_name}] Upload file: {local_path} -> s3://{bucket_name}/{key}")
         try:
             self.s3_client.upload_file(local_path, bucket_name, key)
             self.invalidate_cache(bucket_name)
             self.mark_s3_for_refresh()
+            log_info(f"[{self.endpoint_name}] Upload completed: {local_path} -> s3://{bucket_name}/{key}")
             return True
         except (ClientError, Exception) as e:
-            self.connection_error = f"Upload error: {str(e)}"
+            self._set_connection_error(f"Upload error: {e}", error=e, stage="UploadObject")
             return False
 
     def copy_object(self, source_bucket, source_key, dest_bucket, dest_key, version_id=None):
@@ -932,6 +1350,10 @@ class S3Manager:
         """
         if self.s3_client is None:
             return False
+        log_debug(
+            f"[{self.endpoint_name}] Copy object: s3://{source_bucket}/{source_key} -> "
+            f"s3://{dest_bucket}/{dest_key}, version_id={version_id}"
+        )
         try:
             copy_source = {'Bucket': source_bucket, 'Key': source_key}
             if version_id:
@@ -939,14 +1361,19 @@ class S3Manager:
             self.s3_client.copy_object(CopySource=copy_source, Bucket=dest_bucket, Key=dest_key)
             self.invalidate_cache(dest_bucket)
             self.mark_s3_for_refresh()
+            log_info(
+                f"[{self.endpoint_name}] Copy completed: s3://{source_bucket}/{source_key} -> "
+                f"s3://{dest_bucket}/{dest_key}"
+            )
             return True
         except (ClientError, Exception) as e:
-            self.connection_error = f"Copy error: {str(e)}"
+            self._set_connection_error(f"Copy error: {e}", error=e, stage="CopyObject")
             return False
 
     def delete_object(self, bucket_name, key, version_id=None):
         if self.s3_client is None:
             return False
+        log_debug(f"[{self.endpoint_name}] Delete object: s3://{bucket_name}/{key}, version_id={version_id}")
         try:
             extra_args = {}
             if version_id:
@@ -954,9 +1381,10 @@ class S3Manager:
             self.s3_client.delete_object(Bucket=bucket_name, Key=key, **extra_args)
             self.invalidate_cache(bucket_name)
             self.mark_s3_for_refresh()
+            log_info(f"[{self.endpoint_name}] Delete completed: s3://{bucket_name}/{key}")
             return True
         except (ClientError, Exception) as e:
-            self.connection_error = f"Delete error: {str(e)}"
+            self._set_connection_error(f"Delete error: {e}", error=e, stage="DeleteObject")
             return False
 
     def delete_old_versions(self, bucket_name, key):
@@ -978,7 +1406,7 @@ class S3Manager:
             self.mark_s3_for_refresh()
             return deleted_count
         except (ClientError, Exception) as e:
-            self.connection_error = f"Delete old version error: {str(e)}"
+            self._set_connection_error(f"Delete old version error: {e}", error=e, stage="DeleteOldVersions")
             return 0
 
     def enable_versioning(self, bucket_name):
@@ -990,9 +1418,10 @@ class S3Manager:
                 Bucket=bucket_name,
                 VersioningConfiguration={'Status': 'Enabled'}
             )
+            log_info(f"[{self.endpoint_name}] Versioning enabled: {bucket_name}")
             return True
         except (ClientError, Exception) as e:
-            self.connection_error = f"Enable Versioning error: {str(e)}"
+            self._set_connection_error(f"Enable versioning error: {e}", error=e, stage="EnableVersioning")
             return False
 
     def disable_versioning(self, bucket_name):
@@ -1004,9 +1433,10 @@ class S3Manager:
                 Bucket=bucket_name,
                 VersioningConfiguration={'Status': 'Suspended'}
             )
+            log_info(f"[{self.endpoint_name}] Versioning suspended: {bucket_name}")
             return True
         except (ClientError, Exception) as e:
-            self.connection_error = f"Disable Vesrsioning error: {str(e)}"
+            self._set_connection_error(f"Disable versioning error: {e}", error=e, stage="DisableVersioning")
             return False
 
     def get_versioning_status_cached(self, bucket_name):
@@ -1024,7 +1454,7 @@ class S3Manager:
             response = self.s3_client.get_bucket_versioning(Bucket=bucket_name)
             return response.get('Status', 'Disabled')
         except (ClientError, Exception) as e:
-            self.connection_error = f"Get Ver Satus error: {str(e)}"
+            self._set_connection_error(f"Get versioning status error: {e}", error=e, stage="GetVersioningStatus")
             return None
 
 
@@ -1285,26 +1715,50 @@ class SelectableText(urwid.Text):
 
 
 class FileViewerDialog(urwid.WidgetWrap):
-    def __init__(self, title, content, callback):
+    def __init__(self, title, content, callback, on_save=None):
         self.callback = callback
+        self.on_save = on_save
+        self.content = content
 
         text_widget = urwid.Text(content)
         listbox = urwid.ListBox(urwid.SimpleFocusListWalker([text_widget]))
 
-        close_button = urwid.Button('Close (ESC)')
+        close_button = urwid.Button('[ Close (ESC) ]')
         urwid.connect_signal(close_button, 'click', self.on_close)
+
+        button_widgets = [('weight', 1, urwid.Text(''))]
+        if self.on_save:
+            save_button = urwid.Button('[ Save to file (S) ]')
+            urwid.connect_signal(save_button, 'click', self.on_save_click)
+            button_widgets.extend([
+                ('pack', urwid.AttrMap(save_button, 'button', focus_map='button_focus')),
+                ('fixed', 1, urwid.Text('')),
+            ])
+        button_widgets.extend([
+            ('pack', urwid.AttrMap(close_button, 'button', focus_map='button_focus')),
+            ('weight', 1, urwid.Text('')),
+        ])
+        buttons = urwid.Columns(button_widgets, dividechars=0)
 
         pile = urwid.Pile([
             ('weight', 1, urwid.LineBox(listbox, title)),
-            ('pack', urwid.AttrMap(close_button, None, focus_map='selected'))
+            ('pack', buttons)
         ])
 
         super().__init__(urwid.AttrMap(pile, 'dialog'))
+
+    def on_save_click(self, button):
+        if self.on_save:
+            self.on_save(self.content)
 
     def on_close(self, button):
         self.callback()
 
     def keypress(self, size, key):
+        if key in ('s', 'S', 'ы', 'Ы'):
+            if self.on_save:
+                self.on_save(self.content)
+                return None
         if key == 'esc':
             self.callback()
             return None
@@ -2189,6 +2643,100 @@ class PanelWidget(urwid.WidgetWrap):
 
         return info
 
+    @staticmethod
+    def _extract_response_metadata(response):
+        if not isinstance(response, dict):
+            return {}, {}
+
+        meta = response.get('ResponseMetadata', {})
+        if not isinstance(meta, dict):
+            return {}, {}
+
+        headers = meta.get('HTTPHeaders', {})
+        if not isinstance(headers, dict):
+            headers = {}
+
+        normalized_headers = {}
+        for k, v in headers.items():
+            normalized_headers[str(k).lower()] = str(v)
+
+        return meta, normalized_headers
+
+    @staticmethod
+    def _detect_s3_backend(headers):
+        server = headers.get('server', '').lower()
+
+        if any(h.startswith('x-minio-') for h in headers.keys()) or 'minio' in server:
+            return 'MinIO'
+        if 'radosgw' in server or 'ceph' in server:
+            return 'Ceph RGW'
+        if 'amazon' in server or 'aws' in server:
+            return 'AWS S3'
+        return 'S3-compatible (unknown)'
+
+    @staticmethod
+    def _truncate_text(value, max_len=140):
+        if value is None:
+            return ''
+        s = str(value)
+        return s if len(s) <= max_len else s[:max_len - 3] + '...'
+
+    def _format_feature_status(self, error, none_codes=None):
+        none_codes = set(none_codes or [])
+
+        if isinstance(error, ClientError):
+            err = error.response.get('Error', {}) if isinstance(error.response, dict) else {}
+            code = err.get('Code', 'ClientError')
+            message = self._truncate_text(err.get('Message') or str(error))
+
+            if code in none_codes:
+                return 'None'
+            if code in ('AccessDenied', 'AllAccessDisabled'):
+                return f'Unavailable ({code})'
+            if code in ('NotImplemented', 'XNotImplemented', 'MethodNotAllowed'):
+                return f'Unsupported ({code})'
+            return f'Error ({code}): {message}'
+
+        return f'Error ({error.__class__.__name__}): {self._truncate_text(error)}'
+
+    def _append_response_details(self, info, response, section_title='--- Backend/Response ---'):
+        meta, headers = self._extract_response_metadata(response)
+        if not meta and not headers:
+            return
+
+        info[section_title] = ''
+        info['Backend'] = self._detect_s3_backend(headers)
+
+        status = meta.get('HTTPStatusCode')
+        request_id = meta.get('RequestId')
+        host_id = meta.get('HostId')
+        server = headers.get('server')
+
+        if status is not None:
+            info['Resp HTTP'] = status
+        if request_id:
+            info['Resp RequestId'] = request_id
+        if host_id:
+            info['Resp HostId'] = host_id
+        if server:
+            info['Resp Server'] = server
+
+        selected_header_keys = [
+            'x-amz-request-id',
+            'x-amz-id-2',
+            'x-rgw-request-id',
+            'x-minio-deployment-id',
+            'x-minio-origin-endpoint',
+        ]
+
+        for hdr_key in selected_header_keys:
+            if hdr_key in headers:
+                info[f'Header {hdr_key}'] = headers[hdr_key]
+
+        for hdr_key in sorted(headers.keys()):
+            if hdr_key.startswith('x-minio-') and f'Header {hdr_key}' not in info:
+                info[f'Header {hdr_key}'] = headers[hdr_key]
+
     def _get_s3_bucket_info(self, bucket_name):
         """Полная информация о бакете"""
         info = OrderedDict()
@@ -2197,13 +2745,27 @@ class PanelWidget(urwid.WidgetWrap):
         client = self.s3_manager.s3_client
 
         try:
+            head_bucket_response = None
+            try:
+                head_bucket_response = client.head_bucket(Bucket=bucket_name)
+            except ClientError as e:
+                head_bucket_response = e.response if isinstance(e.response, dict) else None
+                info['Head Bucket'] = self._format_feature_status(e)
+            except Exception as e:
+                info['Head Bucket'] = self._format_feature_status(e)
+
+            if head_bucket_response:
+                self._append_response_details(info, head_bucket_response)
+
             # 1. Region
             try:
                 loc = client.get_bucket_location(Bucket=bucket_name)
                 region = loc.get('LocationConstraint')
-                info['Region'] = region if region else 'us-east-1'
-            except:
-                info['Region'] = 'Unknown'
+                info['Region'] = region if region else 'Service default'
+            except ClientError as e:
+                info['Region'] = self._format_feature_status(e)
+            except Exception as e:
+                info['Region'] = self._format_feature_status(e)
 
             # 2. Versioning
             try:
@@ -2211,8 +2773,10 @@ class PanelWidget(urwid.WidgetWrap):
                 info['Versioning'] = ver.get('Status', 'Disabled')
                 if 'MFADelete' in ver:
                     info['MFA Delete'] = ver['MFADelete']
-            except:
-                pass
+            except ClientError as e:
+                info['Versioning'] = self._format_feature_status(e)
+            except Exception as e:
+                info['Versioning'] = self._format_feature_status(e)
 
             # 3. Encryption (Default)
             try:
@@ -2221,8 +2785,14 @@ class PanelWidget(urwid.WidgetWrap):
                 if rules:
                     algo = rules[0].get('ApplyServerSideEncryptionByDefault', {}).get('SSEAlgorithm', 'None')
                     info['Default Enc'] = algo
-            except:
-                info['Default Enc'] = 'None'
+                else:
+                    info['Default Enc'] = 'None'
+            except ClientError as e:
+                info['Default Enc'] = self._format_feature_status(
+                    e, none_codes={'ServerSideEncryptionConfigurationNotFoundError'}
+                )
+            except Exception as e:
+                info['Default Enc'] = self._format_feature_status(e)
 
             # 4. Lifecycle Configuration
             try:
@@ -2230,18 +2800,20 @@ class PanelWidget(urwid.WidgetWrap):
                 rules = lc.get('Rules', [])
                 info['Lifecycle'] = f"{len(rules)} rule(s) configured"
             except ClientError as e:
-                # Часто возвращает ошибку, если правил нет
-                if "NoSuchLifecycleConfiguration" in str(e):
-                    info['Lifecycle'] = "None"
-                else:
-                    info['Lifecycle'] = "Error/None"
+                info['Lifecycle'] = self._format_feature_status(
+                    e, none_codes={'NoSuchLifecycleConfiguration'}
+                )
+            except Exception as e:
+                info['Lifecycle'] = self._format_feature_status(e)
 
             # 5. CORS
             try:
-                cors = client.get_bucket_cors(Bucket=bucket_name)
+                client.get_bucket_cors(Bucket=bucket_name)
                 info['CORS'] = "Configured"
-            except:
-                info['CORS'] = "None"
+            except ClientError as e:
+                info['CORS'] = self._format_feature_status(e, none_codes={'NoSuchCORSConfiguration'})
+            except Exception as e:
+                info['CORS'] = self._format_feature_status(e)
 
             # 6. ACL / Owner
             try:
@@ -2249,8 +2821,12 @@ class PanelWidget(urwid.WidgetWrap):
                 owner = acl.get('Owner', {})
                 info['--- Access ---'] = ''
                 info['Owner'] = owner.get('DisplayName', owner.get('ID', 'N/A'))
-            except:
-                pass
+            except ClientError as e:
+                info['--- Access ---'] = ''
+                info['Owner'] = self._format_feature_status(e)
+            except Exception as e:
+                info['--- Access ---'] = ''
+                info['Owner'] = self._format_feature_status(e)
 
             # 7. Usage / Quotas (Специфично для Ceph, часто недоступно через стандартный API)
             # Для Ceph можно попробовать получить через GetBucketAccelerateConfiguration или другие хаки, 
@@ -2260,8 +2836,10 @@ class PanelWidget(urwid.WidgetWrap):
             try:
                 pay = client.get_bucket_request_payment(Bucket=bucket_name)
                 info['Payer'] = pay.get('Payer', 'BucketOwner')
-            except:
-                pass
+            except ClientError as e:
+                info['Payer'] = self._format_feature_status(e)
+            except Exception as e:
+                info['Payer'] = self._format_feature_status(e)
 
         except Exception as e:
             info['Error'] = str(e)
@@ -2283,10 +2861,12 @@ class PanelWidget(urwid.WidgetWrap):
         try:
             client = self.s3_manager.s3_client
             obj = client.head_object(Bucket=bucket, Key=key)
+            self._append_response_details(info, obj)
 
             # --- Основные свойства ---
             info['Size'] = format_size(obj.get('ContentLength', 0)) + f" ({obj.get('ContentLength', 0)})"
-            info['Last Mod'] = obj.get('LastModified').strftime('%Y-%m-%d %H:%M:%S')
+            last_modified = obj.get('LastModified')
+            info['Last Mod'] = last_modified.strftime('%Y-%m-%d %H:%M:%S') if last_modified else 'N/A'
             info['MIME Type'] = obj.get('ContentType', 'N/A')
             info['Storage'] = obj.get('StorageClass', 'STANDARD')
             info['ETag'] = obj.get('ETag', '').replace('"', '')
@@ -2328,8 +2908,12 @@ class PanelWidget(urwid.WidgetWrap):
 
                     if matched_rules:
                         lifecycle_info['Potential Rule'] = f"{', '.join(matched_rules)} (Pending application)"
-                except:
-                    pass  # Правил нет или нет прав
+                except ClientError as e:
+                    status = self._format_feature_status(e, none_codes={'NoSuchLifecycleConfiguration'})
+                    if status != 'None':
+                        lifecycle_info['Lifecycle Rules'] = status
+                except Exception as e:
+                    lifecycle_info['Lifecycle Rules'] = self._format_feature_status(e)
 
             if 'ReplicationStatus' in obj:
                 lifecycle_info['Replication'] = obj['ReplicationStatus']
@@ -2366,6 +2950,7 @@ class PanelWidget(urwid.WidgetWrap):
                     info[f"Meta-{k}"] = v
 
             # --- Tags ---
+            tags_status = None
             try:
                 tags_resp = client.get_object_tagging(Bucket=bucket, Key=key)
                 tags = tags_resp.get('TagSet', [])
@@ -2373,8 +2958,15 @@ class PanelWidget(urwid.WidgetWrap):
                     info['--- Tags ---'] = ''
                     for tag in tags:
                         info[f"Tag: {tag['Key']}"] = tag['Value']
-            except ClientError:
-                pass
+                else:
+                    tags_status = 'None'
+            except ClientError as e:
+                tags_status = self._format_feature_status(e, none_codes={'NoSuchTagSet'})
+            except Exception as e:
+                tags_status = self._format_feature_status(e)
+
+            if tags_status:
+                info['Tags'] = tags_status
 
                 # --- ACL ---
             try:
@@ -2396,8 +2988,18 @@ class PanelWidget(urwid.WidgetWrap):
 
                 if grants:
                     info['ACL'] = ", ".join(grants[:3])  # Показываем первые 3 компактно
-            except:
-                pass
+                else:
+                    info['ACL'] = 'None'
+            except ClientError as e:
+                status = self._format_feature_status(e)
+                info['--- Permissions ---'] = ''
+                info['Owner'] = status
+                info['ACL'] = status
+            except Exception as e:
+                status = self._format_feature_status(e)
+                info['--- Permissions ---'] = ''
+                info['Owner'] = status
+                info['ACL'] = status
 
             # --- Versions ---
             try:
@@ -2410,18 +3012,27 @@ class PanelWidget(urwid.WidgetWrap):
                         for i, v in enumerate(obj_versions[:5]):
                             vid = v.get('VersionId', 'null')[:8]
                             is_cur = " *" if v.get('IsLatest') else ""
-                            date = v.get('LastModified').strftime('%m-%d %H:%M')
+                            last_mod = v.get('LastModified')
+                            date = last_mod.strftime('%m-%d %H:%M') if last_mod else 'n/a'
                             size = format_size(v.get('Size', 0))
                             info[f"v{i + 1}"] = f"{vid:<8} {date} {size}{is_cur}"
-            except:
-                pass
+                    else:
+                        info['Versions'] = 'None'
+                else:
+                    info['Versions'] = 'None'
+            except ClientError as e:
+                info['Versions'] = self._format_feature_status(e)
+            except Exception as e:
+                info['Versions'] = self._format_feature_status(e)
 
             # --- Presigned URL ---
             try:
                 url = client.generate_presigned_url('get_object', Params={'Bucket': bucket, 'Key': key}, ExpiresIn=3600)
                 info['URL_FULL'] = url  # Ключ для FileInfoDialog
-            except:
-                pass
+            except ClientError as e:
+                info['Presigned URL'] = self._format_feature_status(e)
+            except Exception as e:
+                info['Presigned URL'] = self._format_feature_status(e)
 
         except Exception as e:
             info['Error'] = str(e)
@@ -2924,8 +3535,26 @@ class PanelWidget(urwid.WidgetWrap):
 
         except Exception as e:
             error_msg = str(e)
-            self.app.loop.set_alarm_in(0, lambda m, u, err=error_msg:
-            self.app.show_result(f"Error loading objects: {err}", is_error=True))
+            log_exception(f"S3 background load failed (endpoint={self.current_endpoint}, bucket={bucket_name})", e)
+            if self.s3_manager:
+                self.s3_manager.connection_error = error_msg
+                self.s3_manager.connection_error_details = self.s3_manager._build_connection_error_details(
+                    "ListObjects", e
+                )
+
+            self.app.loop.set_alarm_in(
+                0,
+                lambda m, u, err=error_msg: self.app.show_result(
+                    f"Error loading objects: {err}", severity='error'
+                )
+            )
+            if self.s3_manager and self.current_endpoint:
+                details = self.s3_manager.connection_error_details or error_msg
+                self.app.loop.set_alarm_in(
+                    0,
+                    lambda m, u, endpoint=self.current_endpoint, d=details:
+                    self.app.show_s3_connection_error_dialog(endpoint, d)
+                )
             self.app.wakeup()
         finally:
             self.loading_in_progress = False
@@ -3171,8 +3800,12 @@ class PanelWidget(urwid.WidgetWrap):
                 data = {'type': 'error', 'can_select': False}
                 text = SelectableText(f'  {error_msg}', data, self)
                 self.walker.append(urwid.AttrMap(text, 'error'))
+                details = self.s3_manager.connection_error_details or self.s3_manager.connection_error
                 self.app.show_result(
-                    f'Cannot connect to {self.current_endpoint}: {self.s3_manager.connection_error[:80]}')
+                    f'Cannot connect to {self.current_endpoint}: {self.s3_manager.connection_error[:80]}',
+                    severity='error'
+                )
+                self.app.show_s3_connection_error_dialog(self.current_endpoint, details)
                 return
 
             self.app.show_result("")
@@ -4415,6 +5048,14 @@ class DualPaneApp:
         """
         self.result_text.set_text(message)
 
+        if message:
+            if severity == 'error':
+                log_error(f"UI error: {message}")
+            elif severity == 'warning':
+                log_warning(f"UI warning: {message}")
+            elif APP_LOGGER.isEnabledFor(logging.DEBUG):
+                log_debug(f"UI info: {message}")
+
         # Словарь соответствия типов сообщений и стилей палитры
         style_map = {
             'info': 'result',
@@ -4427,6 +5068,53 @@ class DualPaneApp:
         # {None: target_style} означает "применить этот стиль ко всему содержимому,
         # у которого нет своего жестко заданного стиля"
         self.result_map.set_attr_map({None: target_style})
+
+    def show_s3_connection_error_dialog(self, endpoint_name, details):
+        log_error(f"S3 connection error dialog opened for endpoint '{endpoint_name}'")
+        content = (
+            f"Cannot connect to S3 endpoint: {endpoint_name}\n"
+            f"{'=' * 60}\n\n"
+            f"{details}"
+        )
+        dialog = FileViewerDialog(
+            "S3 Connection Error",
+            content,
+            self.close_dialog,
+            on_save=lambda text: self.prompt_save_error_report(endpoint_name, text)
+        )
+        self.show_dialog(dialog, width=('relative', 85), height=('relative', 75))
+
+    def prompt_save_error_report(self, endpoint_name, content):
+        safe_endpoint = re.sub(r'[^A-Za-z0-9._-]+', '_', endpoint_name).strip('_') or 'endpoint'
+        timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        default_filename = f"s3-connection-error-{safe_endpoint}-{timestamp}.txt"
+        default_path = os.path.join(os.getcwd(), default_filename)
+
+        def callback(confirmed, file_path):
+            self.close_dialog()
+            if not confirmed:
+                return
+
+            try:
+                target_path = os.path.abspath(os.path.expanduser(file_path))
+                parent_dir = os.path.dirname(target_path)
+                if parent_dir and not os.path.exists(parent_dir):
+                    os.makedirs(parent_dir, exist_ok=True)
+
+                with open(target_path, 'w', encoding='utf-8', newline='\n') as f:
+                    f.write(content)
+
+                self.show_result(f"Connection error saved to: {target_path}")
+            except Exception as e:
+                self.show_result(f"Failed to save connection error: {e}", severity='error')
+
+        dialog = InputDialog(
+            "Save Connection Error",
+            "File path: ",
+            callback,
+            default_text=default_path
+        )
+        self.show_dialog(dialog, width=('relative', 75), height=('relative', 14))
 
     def get_active_panel(self):
         return self.left_panel if self.columns.focus_position == 0 else self.right_panel
@@ -5769,8 +6457,24 @@ if __name__ == '__main__':
                         help='Vault username (will prompt if missing)')
     parser.add_argument('--vault-pass', 
                         help='Vault password (will prompt if missing - INSECURE in history)')
+    parser.add_argument('--debug', action='store_true',
+                        help='Enable debug mode and write extended diagnostics to log file')
+    parser.add_argument('--log-file', default='s3-commander.log',
+                        help='Path to application log file (default: s3-commander.log)')
     
     args = parser.parse_args()
+
+    setup_logging(args.log_file, debug=args.debug)
+    install_exception_logging()
+    log_info(f"S3 Commander startup, version={__VERSION__}")
+    if args.debug:
+        safe_args = {}
+        for key, value in vars(args).items():
+            if key in ('vault_pass',):
+                safe_args[key] = '***' if value else None
+            else:
+                safe_args[key] = value
+        log_debug(f"CLI args: {safe_args}")
 
     # Инициализация конфига с аргументами
     s3_config = S3Config(args)
@@ -5778,4 +6482,5 @@ if __name__ == '__main__':
     # Запуск приложения
     app = DualPaneApp(s3_config)
     app.run()
+    log_info("S3 Commander stopped")
     print(f'S3 Commander - TUI File Manager for S3 ; Version {__VERSION__}')

@@ -15,6 +15,8 @@
       "url": "http://192.168.1.23:7480",
       "access_key": "s3access",
       "secret_key": "s3secret",
+      "verify_ssl": true,
+      "ca_bundle": "/etc/ssl/certs/ca-certificates.crt",
       "buckets": [
         "iii",
         "qqqq"
@@ -25,7 +27,8 @@
       "name": "Error",
       "url": "http://localhost:7481",
       "access_key": "s3access",
-      "secret_key": "s3secret"
+      "secret_key": "s3secret",
+      "verify_ssl": false
     }
   ]
 }
